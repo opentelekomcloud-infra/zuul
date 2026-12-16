@@ -1155,7 +1155,19 @@ class PipelineManager(metaclass=ABCMeta):
                 if not source:
                     continue
                 log.debug("  Found source: %s", source)
-                dep = source.getChangeByURLWithRetry(match, event)
+                try:
+                    dep = source.getChangeByURLWithRetry(match, event)
+                except exceptions.ChangeNotFound:
+                    log.debug("Dependency %s not found", match)
+                    continue
+                except Exception:
+                    # A transient source failure (e.g. an API outage)
+                    # must not drop the triggering event; skip the
+                    # dependency for this pass.
+                    log.exception(
+                        "Unable to resolve dependency %s; "
+                        "skipping", match)
+                    continue
                 if dep and (not dep.is_merged) and dep not in dependencies:
                     log.debug("  Adding dependency: %s", dep)
                     dependencies.append(dep)

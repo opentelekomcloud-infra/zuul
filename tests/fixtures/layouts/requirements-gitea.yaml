@@ -13,7 +13,7 @@
         - event: gt_pull_request
           action:
             - opened
-            - changed
+            - synchronized
     success:
       gitea:
         comment: true
@@ -32,7 +32,7 @@
         - event: gt_pull_request
           action:
             - opened
-            - changed
+            - synchronized
     success:
       gitea:
         comment: true
@@ -42,7 +42,7 @@
     manager: independent
     require:
       gitea:
-        labels:
+        label:
           - gateit
           - another_label
     trigger:
@@ -53,7 +53,7 @@
         - event: gt_pull_request
           action:
             - opened
-            - changed
+            - synchronized
     success:
       gitea:
         comment: true

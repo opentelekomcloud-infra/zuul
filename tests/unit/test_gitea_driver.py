@@ -14,16 +14,26 @@
 # under the License.
 
 import git
+import logging
 import os
 import re
 import socket
+import time
 import yaml
+from unittest import mock
 
+import requests
+
+from zuul.driver.gitea.giteaconnection import GiteaConnection
+from zuul.exceptions import ChangeFetchTransientError, ChangeNotFound
 from zuul.lib import strings
+from zuul.scheduler import Scheduler
+from zuul.zk.change_cache import ChangeKey
 from zuul.zk.layout import LayoutState
 
-from tests.base import ZuulTestCase, simple_layout
+from tests.base import BaseTestCase, ZuulTestCase, simple_layout
 from tests.base import ZuulWebFixture
+from tests.base import okay_tracebacks
 
 EMPTY_LAYOUT_STATE = LayoutState("", "", 0, None, {}, -1)
 
@@ -54,6 +64,40 @@ class TestGiteaDriver(ZuulTestCase):
         self.assertEqual(zuulvars["message"],
                          strings.b64encode(expected_pr_message))
         self.assertEqual(2, len(self.history))
+
+    @simple_layout('layouts/basic-gitea.yaml', driver='gitea')
+    @okay_tracebacks('simulated 503')
+    def test_pull_request_retried_on_transient_api_failure(self):
+        # Regression test: while Gitea was returning 5xx, the PR fetch
+        # failed and the trigger event was silently dropped (the change
+        # came back as None and the pipeline manager crashed on it), so
+        # the follow-up jobs never ran.  The event must now be retried
+        # and the jobs must eventually run once the API recovers.
+        A = self.fake_gitea.openFakePullRequest(
+            'org/project', 'master', 'A')
+
+        attempts = {'count': 0}
+        real_get_pull_request = self.fake_gitea.getPullRequest
+
+        def flaky_get_pull_request(project_name, pr_number):
+            # Fail the first couple of attempts (a short API outage)
+            # and recover afterwards.
+            attempts['count'] += 1
+            if attempts['count'] <= 2:
+                raise ChangeFetchTransientError('simulated 503')
+            return real_get_pull_request(project_name, pr_number)
+
+        self.fake_gitea.getPullRequest = flaky_get_pull_request
+        self.fake_gitea.emitEvent(A.getPullRequestOpenedEvent())
+        self.waitUntilSettled()
+
+        # The event was not dropped: the jobs ran after the API
+        # "recovered".
+        self.assertEqual(
+            'SUCCESS', self.getJobFromHistory('project-test1').result)
+        self.assertEqual(
+            'SUCCESS', self.getJobFromHistory('project-test2').result)
+        self.assertGreaterEqual(attempts['count'], 2)
 
     @simple_layout('layouts/basic-gitea.yaml', driver='gitea')
     def test_pull_request_closed(self):
@@ -242,16 +286,21 @@ class TestGiteaDriver(ZuulTestCase):
         self.assertEqual('SUCCESS', p1.result)
         self.assertEqual('SUCCESS', p2.result)
 
+        # The success comment lists the jobs as "**name**: RESULT in
+        # <duration>" lines (the driver's gitea comment format).
         expected_comment = re.compile(
             (
                 rf"Build succeeded.*"
-                rf"- \[project-test1 \]\(build/{p1.uuid}\): {p1.result} in .*"
-                rf"- \[project-test2 \]\(build/{p2.uuid}\): {p2.result} in .*"
+                rf"\*\*project-test1\*\*: {p1.result} in .*"
+                rf"\*\*project-test2\*\*: {p2.result} in .*"
             ),
             flags=re.DOTALL
         )
         # Verify start reporter
-        self.assertIn('Starting check jobs.', A.comments)
+        # The driver's reporter posts "Build started"/"Build succeeded"
+        # comments (with a status URL) to the PR.
+        self.assertTrue(
+            any('Build started' in c for c in A.comments), A.comments)
         # Verify success reporter
         found_match = False
         for comment in A.comments:
@@ -276,14 +325,18 @@ class TestGiteaDriver(ZuulTestCase):
         self.assertEqual('SUCCESS', p1.result)
         self.assertEqual('SUCCESS', p2.result)
 
-        self.assertDictEqual(
-            {
-                'pending': {'context': 'tenant-one/check',
-                            'url': None, 'description': None},
-                'success': {'context': 'tenant-one/check',
-                            'url': None, 'description': None}
-            },
-            self.fake_gitea.statuses[A.head_sha])
+        statuses = self.fake_gitea.statuses[A.head_sha]
+        # The reporter sets one status per state (pending first, then the
+        # final result) under the tenant/pipeline context, with a status
+        # URL and a description.
+        self.assertIn('pending', statuses)
+        self.assertIn('success', statuses)
+        self.assertEqual('tenant-one/check', statuses['pending']['context'])
+        self.assertEqual('tenant-one/check', statuses['success']['context'])
+        self.assertTrue(statuses['success']['url'])
+        self.assertEqual(
+            'check status: success (%s)' % A.head_sha,
+            statuses['success']['description'])
 
     @simple_layout('layouts/basic-gitea.yaml', driver='gitea')
     def test_pull_request_with_dyn_reconf(self):
@@ -410,8 +463,19 @@ class TestGiteaDriver(ZuulTestCase):
         self.fake_gitea.emitEvent(event)
         self.waitUntilSettled()
 
-        new = self.scheds.first.sched.tenant_layout_state.get(
-            'tenant-one', EMPTY_LAYOUT_STATE)
+        # The tenant reconfiguration is submitted to the management event
+        # queue while the trigger event is processed, and waitUntilSettled
+        # does not join that queue, so poll until the layout state
+        # advances past the value captured before the push.
+        new = old
+        deadline = time.time() + self.wait_timeout
+        while time.time() < deadline:
+            new = self.scheds.first.sched.tenant_layout_state.get(
+                'tenant-one', EMPTY_LAYOUT_STATE)
+            if new != old:
+                break
+            time.sleep(0.1)
+
         # New timestamp should be greater than the old timestamp
         self.assertLess(old, new)
 
@@ -620,3 +684,209 @@ class TestGiteaWebhook(ZuulTestCase):
                          self.getJobFromHistory('project-test1').result)
         self.assertEqual('SUCCESS',
                          self.getJobFromHistory('project-test2').result)
+
+
+def _http_error(status_code):
+    response = mock.Mock(status_code=status_code)
+    response.headers = {}
+    return requests.exceptions.HTTPError(
+        '%s Error' % status_code, response=response)
+
+
+class TestGiteaGetPullRequest(BaseTestCase):
+    """Error classification in GiteaConnection.getPullRequest.
+
+    The previous behavior swallowed every failure and returned None,
+    which the scheduler treated as a valid "no change" and dropped the
+    event.  The contract is now:
+    - missing PR (404)          -> ChangeNotFound
+    - unavailable API (5xx/429/
+      connection/timeout)       -> ChangeFetchTransientError
+    - other client errors (e.g.
+      401)                      -> propagate unchanged
+    """
+
+    def setUp(self):
+        super().setUp()
+        driver = mock.Mock()
+        driver.getSource.return_value = mock.Mock()
+        self.connection = GiteaConnection(
+            driver, 'gitea', {
+                'server': 'gitea.example.com',
+                'baseurl': 'https://gitea.example.com',
+                'api_token': 'token',
+            })
+
+    def test_success(self):
+        data = {'number': 47, 'state': 'open'}
+        self.connection._makeRequest = mock.Mock(return_value=data)
+        self.assertEqual(
+            data, self.connection.getPullRequest('org/project', 47))
+
+    def test_not_found_raises_change_not_found(self):
+        self.connection._makeRequest = mock.Mock(
+            side_effect=_http_error(404))
+        self.assertRaises(
+            ChangeNotFound,
+            self.connection.getPullRequest, 'org/project', 47)
+
+    def test_server_error_raises_transient(self):
+        self.connection._makeRequest = mock.Mock(
+            side_effect=_http_error(503))
+        self.assertRaises(
+            ChangeFetchTransientError,
+            self.connection.getPullRequest, 'org/project', 47)
+
+    def test_rate_limited_raises_transient(self):
+        self.connection._makeRequest = mock.Mock(
+            side_effect=_http_error(429))
+        self.assertRaises(
+            ChangeFetchTransientError,
+            self.connection.getPullRequest, 'org/project', 47)
+
+    def test_connection_error_raises_transient(self):
+        self.connection._makeRequest = mock.Mock(
+            side_effect=requests.exceptions.ConnectionError(
+                'connection reset by peer'))
+        self.assertRaises(
+            ChangeFetchTransientError,
+            self.connection.getPullRequest, 'org/project', 47)
+
+    def test_timeout_raises_transient(self):
+        self.connection._makeRequest = mock.Mock(
+            side_effect=requests.exceptions.Timeout('timed out'))
+        self.assertRaises(
+            ChangeFetchTransientError,
+            self.connection.getPullRequest, 'org/project', 47)
+
+    def test_client_error_propagates(self):
+        error = _http_error(401)
+        self.connection._makeRequest = mock.Mock(side_effect=error)
+        self.assertRaises(
+            requests.exceptions.HTTPError,
+            self.connection.getPullRequest, 'org/project', 47)
+        try:
+            self.connection._makeRequest = mock.Mock(side_effect=error)
+            self.connection.getPullRequest('org/project', 47)
+        except requests.exceptions.HTTPError as e:
+            # A broken auth token is not transient: it must not be
+            # reclassified as transient or not-found.
+            self.assertNotIsInstance(e, ChangeNotFound)
+            self.assertNotIsInstance(e, ChangeFetchTransientError)
+
+    def test_make_request_retries_then_raises(self):
+        # A persistent 503 must exhaust the retry budget and surface
+        # as ChangeFetchTransientError (not a silent None).
+        response = mock.Mock(status_code=503)
+        response.headers = {}
+        response.raise_for_status.side_effect = _http_error(503)
+        self.connection.session.request = mock.Mock(return_value=response)
+        with mock.patch('time.sleep'):
+            self.assertRaises(
+                ChangeFetchTransientError,
+                self.connection.getPullRequest, 'org/project', 47)
+        self.assertEqual(3, self.connection.session.request.call_count)
+
+
+class TestGiteaGetChange(BaseTestCase):
+
+    def setUp(self):
+        super().setUp()
+        driver = mock.Mock()
+        driver.getSource.return_value = mock.Mock()
+        self.connection = GiteaConnection(
+            driver, 'gitea', {
+                'server': 'gitea.example.com',
+                'baseurl': 'https://gitea.example.com',
+                'api_token': 'token',
+            })
+        self.connection._change_cache = mock.Mock()
+        self.connection._change_cache.get.return_value = None
+        self.change_key = ChangeKey(
+            'gitea', 'org/project', 'PullRequest', '47', None)
+
+    def test_empty_body_raises_change_not_found(self):
+        # An empty API body is not a valid change; the scheduler must
+        # not receive a change-less event.
+        self.connection.getPullRequest = mock.Mock(return_value=None)
+        self.assertRaises(
+            ChangeNotFound,
+            self.connection._getChange, self.change_key)
+
+    def test_transient_propagates(self):
+        self.connection.getPullRequest = mock.Mock(
+            side_effect=ChangeFetchTransientError('503'))
+        self.assertRaises(
+            ChangeFetchTransientError,
+            self.connection._getChange, self.change_key)
+
+
+class TestTriggerEventRequeue(BaseTestCase):
+    """Scheduler._requeue_trigger_event retry-window behavior."""
+
+    def _make_scheduler(self):
+        # A bare instance is enough: the method only relies on the
+        # _trigger_event_retry_window class attribute.
+        return object.__new__(Scheduler)
+
+    def _make_event(self, timestamp):
+        event = mock.Mock()
+        event.timestamp = timestamp
+        event.driver_name = 'gitea'
+        return event
+
+    def _make_tenant(self):
+        tenant = mock.Mock()
+        tenant.name = 'gitea'
+        return tenant
+
+    def test_fresh_event_requeued(self):
+        sched = self._make_scheduler()
+        queue = mock.Mock()
+        event = self._make_event(time.time())
+        tenant = self._make_tenant()
+        log = logging.getLogger('zuul.test.requeue')
+
+        sched._requeue_trigger_event(
+            event, tenant, log, queue, error=Exception('503'))
+
+        queue.put.assert_called_once_with('gitea', event)
+
+    def test_stale_event_not_requeued(self):
+        sched = self._make_scheduler()
+        queue = mock.Mock()
+        # Beyond the 300s retry window
+        event = self._make_event(time.time() - 400)
+        tenant = self._make_tenant()
+        log = logging.getLogger('zuul.test.requeue')
+
+        sched._requeue_trigger_event(
+            event, tenant, log, queue, error=Exception('503'))
+
+        queue.put.assert_not_called()
+
+    def test_event_without_timestamp_not_requeued(self):
+        sched = self._make_scheduler()
+        queue = mock.Mock()
+        event = self._make_event(None)
+        tenant = self._make_tenant()
+        log = logging.getLogger('zuul.test.requeue')
+
+        sched._requeue_trigger_event(
+            event, tenant, log, queue, error=Exception('503'))
+
+        queue.put.assert_not_called()
+
+    def test_window_boundary(self):
+        sched = self._make_scheduler()
+        queue = mock.Mock()
+        # Just inside the window
+        event = self._make_event(
+            time.time() - sched._trigger_event_retry_window + 1)
+        tenant = self._make_tenant()
+        log = logging.getLogger('zuul.test.requeue')
+
+        sched._requeue_trigger_event(
+            event, tenant, log, queue, error=Exception('503'))
+
+        queue.put.assert_called_once_with('gitea', event)

@@ -97,7 +97,14 @@ class GiteaSource(BaseSource):
             change.oldrev = getattr(event, 'oldrev', None)
             change.newrev = getattr(event, 'newrev', None)
             change.url = self.connection.getGitwebUrl(change_key.project_name, sha=change.newrev)
+            # The changed file list (from the push webhook's commits array)
+            # is what the scheduler's Branch.updatesConfig() checks to
+            # decide whether the push updated the tenant configuration.
             change.files = []
+            if getattr(event, 'commits', None):
+                for commit in event.commits:
+                    for key in ('added', 'modified', 'removed'):
+                        change.files.extend(commit.get(key, []))
             change.source_event = event
             self.log.debug("Created Branch change: %s" % change)
 

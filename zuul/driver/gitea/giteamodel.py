@@ -128,6 +128,13 @@ class GiteaTriggerEvent(TriggerEvent):
         self.commits = []
         self.tag = None
         self.message_edited = None  # Track if PR description was edited
+        # PR head SHA for pull_request events (driver-specific; the base
+        # class only serializes the integer patch_number, so this would be
+        # lost across the ZK event queue without explicit handling below).
+        # Losing it makes getChangeKey() collapse every patchset of a PR
+        # into one change key, so updated PRs never replace the in-flight
+        # build.
+        self.patchset = None
         # "<creator login>:<context>:<state>" for action=status events.
         # Gitea has no commit-status webhook; GiteaConnection.setCommitStatus
         # synthesizes these when Zuul itself posts a status.
@@ -146,6 +153,7 @@ class GiteaTriggerEvent(TriggerEvent):
         d["commits"] = self.commits
         d["tag"] = self.tag
         d["status"] = self.status
+        d["patchset"] = self.patchset
         return d
 
     def updateFromDict(self, d):
@@ -161,6 +169,7 @@ class GiteaTriggerEvent(TriggerEvent):
         self.commits = d.get("commits", [])
         self.tag = d.get("tag")
         self.status = d.get("status")
+        self.patchset = d.get("patchset")
 
     def _repr(self):
         r = [super(GiteaTriggerEvent, self)._repr()]
@@ -180,12 +189,12 @@ class GiteaTriggerEvent(TriggerEvent):
         return ' '.join(r)
 
     def isPatchsetCreated(self):
-        if self.type == 'pull_request':
+        if self.type == 'gt_pull_request':
             return self.action in ['opened', 'synchronized', 'reopened']
         return False
 
     def isChangeAbandoned(self):
-        if self.type == 'pull_request':
+        if self.type == 'gt_pull_request':
             return self.action == 'closed'
         return False
 

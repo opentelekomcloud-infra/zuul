@@ -216,6 +216,12 @@ class Scheduler(threading.Thread):
     tracer = trace.get_tracer("zuul")
 
     _stats_interval = 30
+    # How long (in seconds) a trigger event may be requeued while the
+    # change could not be fetched because the source's API was
+    # temporarily unavailable (e.g. a Gitea 5xx outage).  Measured from
+    # when the event was received; after this window the event is
+    # dropped with an error log.
+    _trigger_event_retry_window = 300
     _semaphore_cleanup_interval = IntervalTrigger(minutes=60, jitter=60)
     _general_cleanup_interval = IntervalTrigger(minutes=60, jitter=60)
     _build_request_cleanup_interval = IntervalTrigger(seconds=60, jitter=5)
@@ -2573,6 +2579,29 @@ class Scheduler(threading.Thread):
             self.log.debug("Skipping locked trigger event queue in tenant %s",
                            tenant.name)
 
+    def _requeue_trigger_event(self, event, tenant, log, queue, error):
+        """Requeue a trigger event whose change fetch failed transiently.
+
+        A source API outage (e.g. Gitea returning 5xx) must not cause
+        trigger events to be silently dropped: the event is requeued so
+        it is retried on a later pass, but only while the event is still
+        within the retry window (measured from when it was received), so
+        a prolonged outage does not hold events indefinitely.
+        """
+        if (event.timestamp and
+                time.time() - event.timestamp <
+                self._trigger_event_retry_window):
+            log.warning(
+                "Transient error fetching change for event %s: %s; "
+                "requeueing for retry in tenant %s",
+                event, error, tenant.name)
+            queue.put(event.driver_name, event)
+        else:
+            log.error(
+                "Transient error fetching change for event %s: %s; "
+                "giving up after retry window in tenant %s",
+                event, error, tenant.name)
+
     def _forward_trigger_event(self, event, tenant):
         log = get_annotated_logger(self.log, event.zuul_event_id)
         trusted, project = tenant.getProject(event.canonical_project_name)
@@ -2586,6 +2615,20 @@ class Scheduler(threading.Thread):
         except exceptions.ChangeNotFound as e:
             log.debug("Unable to get change %s from source %s",
                       e.change, project.source)
+            return
+        except exceptions.ChangeFetchTransientError as e:
+            self._requeue_trigger_event(
+                event, tenant, log,
+                queue=self.trigger_events[tenant.name], error=e)
+            return
+
+        if change is None:
+            # A source returning None means the change key does not
+            # belong to it; dropping here (loudly) is the only safe
+            # option, and protects the pipeline managers from
+            # AttributeError on change-less events.
+            log.warning("Source returned no change for event %s; "
+                        "not forwarding", event)
             return
 
         reconfigure_tenant = False
@@ -2736,6 +2779,18 @@ class Scheduler(threading.Thread):
         except exceptions.ChangeNotFound as e:
             log.debug("Unable to get change %s from source %s",
                       e.change, project.source)
+            return
+        except exceptions.ChangeFetchTransientError as e:
+            self._requeue_trigger_event(
+                event, tenant, log,
+                queue=self.pipeline_trigger_events[tenant.name][
+                    manager.pipeline.name],
+                error=e)
+            return
+
+        if change is None:
+            log.warning("Source returned no change for event %s; "
+                        "not processing", event)
             return
 
         if event.isPatchsetCreated():

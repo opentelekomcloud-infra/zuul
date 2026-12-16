@@ -83,7 +83,16 @@ class SQLReporter(BaseReporter):
                 branch=getattr(change, 'branch', ''),
             )
             db_buildset.refs.append(ref)
-        event_change = item.getEventChange()
+        try:
+            event_change = item.getEventChange()
+        except Exception:
+            # The event change is display-only ("Triggered by ..."); a
+            # transient source failure (e.g. an API outage) must not
+            # break buildset reporting.
+            self.log.exception(
+                "Unable to resolve event change for buildset %s",
+                item.uuid)
+            event_change = None
         if event_change:
             db_buildset.createBuildSetEvent(
                 event_time=datetime.datetime.fromtimestamp(

@@ -29,6 +29,17 @@ class ChangeNotFound(Exception):
         super(ChangeNotFound, self).__init__(message)
 
 
+class ChangeFetchTransientError(Exception):
+    """A transient source failure (e.g. a 5xx or connection error from the
+    SCM API) which prevented a change from being fetched.
+
+    Unlike ChangeNotFound, the change may well exist; it could just not be
+    verified at the moment.  Trigger events which hit this should be
+    retried rather than dropped.
+    """
+    pass
+
+
 class RevNotFound(Exception):
     def __init__(self, project, rev):
         self.project = project

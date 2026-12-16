@@ -18,9 +18,11 @@
 import json
 import logging
 import os
+import re
 import time
 import hmac
 import hashlib
+import datetime
 
 import git
 import requests
@@ -108,7 +110,10 @@ class FakeGiteaConnection(giteaconnection.GiteaConnection):
             self._start_event_connector()
 
     def getGitUrl(self, project):
-        return 'file://' + os.path.join(self.upstream_root, project.name)
+        # The merger may pass the project name as a string, the driver
+        # passes a Project object.
+        name = project.name if hasattr(project, 'name') else project
+        return 'file://' + os.path.join(self.upstream_root, name)
 
     def getGitwebUrl(self, project, sha=None):
         url = 'https://%s/%s' % (self.server, project)
@@ -146,7 +151,10 @@ class FakeGiteaConnection(giteaconnection.GiteaConnection):
                 % (self.zuul_web_port, self.connection_name),
                 data=payload, headers=headers)
         else:
-            data = {'headers': headers, 'payload': data}
+            # The event connector reads the webhook payload from the
+            # 'body' key (same contract as the web controller), so the
+            # fake must emit it there too.
+            data = {'headers': headers, 'body': data}
             self.event_queue.put(data)
             return data
 
@@ -154,12 +162,31 @@ class FakeGiteaConnection(giteaconnection.GiteaConnection):
         name = 'push'
         repo_path = os.path.join(self.upstream_root, project)
         repo = git.Repo(repo_path)
-        headsha = repo.head.commit.hexsha
+        head = repo.head.commit
+        headsha = head.hexsha
+        # Report the real before SHA (the head's parent) and the files the
+        # commit changed, in the same shape as real Gitea push webhooks
+        # (commits[].added/modified/removed). The driver needs the changed
+        # file list to trigger a tenant reconfiguration when the push
+        # updates zuul configuration.
+        if head.parents:
+            before = head.parents[0].hexsha
+            changed = repo.git.diff(
+                '--name-only', before, headsha).splitlines()
+        else:
+            before = '0' * 40
+            changed = repo.git.diff(
+                '--name-only', '--root', headsha).splitlines()
         data = {
             'ref': f'refs/heads/{branch}',
-            'before': '1' * 40,
+            'before': before,
             'after': headsha,
-            'commits': [],
+            'commits': [{
+                'id': headsha,
+                'added': changed,
+                'modified': [],
+                'removed': [],
+            }],
             'repository': {'full_name': project},
         }
         return (name, 'push', data)
@@ -167,20 +194,30 @@ class FakeGiteaConnection(giteaconnection.GiteaConnection):
     def getGitBranchEvent(self, project, branch, event_type, rev):
         """Get branch create/delete event
 
+        The driver only handles 'push' webhooks for branch changes
+        (create = before all zeros, delete = after all zeros), so emit
+        push events in the same format as getGitPushEvent.
+
         Args:
             project: Project name
             branch: Branch name
             event_type: 'create' or 'delete'
             rev: Commit SHA
         """
-        name = event_type
+        if event_type == 'create':
+            before = '0' * 40
+            after = rev
+        else:  # delete
+            before = rev
+            after = '0' * 40
         data = {
-            'ref': branch,
-            'ref_type': 'branch',
-            'sha': rev,
+            'ref': f'refs/heads/{branch}',
+            'before': before,
+            'after': after,
+            'commits': [],
             'repository': {'full_name': project},
         }
-        return (name, event_type, data)
+        return ('push', 'push', data)
 
     def getPullRequest(self, project_name, pr_number):
         """Override to return fake PR data"""
@@ -197,7 +234,7 @@ class FakeGiteaConnection(giteaconnection.GiteaConnection):
         return list(pr.files.keys())
 
     def setCommitStatus(self, project_name, sha, state, url=None,
-                        description=None, context=None):
+                        description=None, context=None, change=None):
         """Override to store status in fake storage"""
         status = self.statuses.setdefault(sha, {})
         status[state] = {
@@ -322,6 +359,45 @@ class FakeGiteaConnection(giteaconnection.GiteaConnection):
     def _makeRequest(self, method, path, **kwargs):
         """Override to prevent actual HTTP requests"""
         self.log.debug("Fake Gitea request: %s %s", method, path)
+        # Merges: the driver issues POST /repos/{org}/{pr}/pulls/{n}/merge
+        # and expects an empty 200 body on success.
+        merge_match = re.match(
+            r'^/repos/([^/]+/[^/]+)/pulls/(\d+)/merge$', path)
+        if method == 'POST' and merge_match:
+            data = kwargs.get('json', {})
+            self.mergePull(
+                merge_match.group(1),
+                int(merge_match.group(2)),
+                merge_title=data.get('MergeTitleField'),
+                merge_message=data.get('MergeMessageField'),
+                sha=data.get('head_commit_id'),
+                method=data.get('Do', 'merge'))
+            return None
+        project_match = re.match(r'^/repos/([^/]+/[^/]+)', path)
+        if method == 'GET' and project_match:
+            project_name = project_match.group(1)
+            repo_path = os.path.join(self.upstream_root, project_name)
+            if os.path.exists(os.path.join(repo_path, '.git')):
+                repo = git.Repo(repo_path)
+                # Repo info: report the repository's actual default
+                # branch (its HEAD), like a real Gitea would.  The test
+                # infrastructure commits config to 'master', so the
+                # driver must not fall back to 'main' here or it will
+                # load an empty layout.
+                if path == f'/repos/{project_name}':
+                    try:
+                        default_branch = repo.active_branch.name
+                    except Exception:
+                        default_branch = 'master'
+                    return {'full_name': project_name,
+                            'default_branch': default_branch}
+                # Branch list: report the repository's actual branches.
+                # The config loader only reads zuul.yaml from branches
+                # it knows about, so an empty list here means an empty
+                # layout.
+                if path == f'/repos/{project_name}/branches':
+                    return [{'name': b.name, 'protected': False}
+                            for b in repo.branches]
         return {}
 
 
@@ -437,6 +513,9 @@ class FakePullRequest:
         return (name, 'pull_request', data)
 
     def _getIssueCommentEvent(self, action, body):
+        # The driver requires issue.pull_request (a truthy marker that this
+        # is a PR comment) and a top-level pull_request object for the base
+        # branch and head sha, matching real Gitea webhooks.
         name = 'issue_comment'
         data = {
             'action': action,
@@ -444,6 +523,22 @@ class FakePullRequest:
                 'number': self.number,
                 'title': self.subject,
                 'updated_at': self.last_updated,
+                'pull_request': {
+                    'number': self.number,
+                    'url': (f'https://{self.gitea.server}/'
+                            f'{self.project}/pulls/{self.number}'),
+                },
+            },
+            'pull_request': {
+                'number': self.number,
+                'base': {
+                    'ref': self.branch,
+                    'repo': {'full_name': self.project},
+                },
+                'head': {
+                    'sha': self.head_sha,
+                    'repo': {'full_name': self.project},
+                },
             },
             'repository': {
                 'full_name': self.project,
@@ -506,7 +601,10 @@ class FakePullRequest:
         repo.heads['master'].checkout()
 
     def _updateTimeStamp(self):
-        self.last_updated = str(int(time.time()))
+        # Gitea returns ISO 8601 timestamps (e.g. 2023-01-01T00:00:00Z);
+        # the driver parses them with dateutil, so the fake must too.
+        self.last_updated = datetime.datetime.now(
+            datetime.timezone.utc).isoformat().replace('+00:00', 'Z')
 
     def closePullRequest(self):
         self.state = 'closed'
@@ -552,6 +650,11 @@ class FakePullRequest:
 
     def getPullRequestUpdatedEvent(self):
         self._addCommitToRepo()
+        # Advance the PR's updated_at so the new patchset is strictly newer
+        # than the old one; the change model's isUpdateOf() requires
+        # updated_at > old.updated_at, which gates the abort of the
+        # in-flight build on a new patchset.
+        self._updateTimeStamp()
         return self._getPullRequestEvent('synchronized')
 
     def getPullRequestEditedEvent(self, changes=None):
@@ -570,34 +673,39 @@ class FakePullRequest:
         return self._getIssueCommentEvent('created', comment)
 
     def getPullRequestCommentDeletedEvent(self, comment):
-        return self._getIssueCommentEvent('deleted', comment)
+        # A deleted comment's body is no longer available; real Gitea
+        # webhooks carry an empty body for deleted comments.
+        return self._getIssueCommentEvent('deleted', '')
 
     def getPullRequestLabelUpdatedEvent(self):
         return self._getPullRequestEvent('label_updated')
 
     def getPullRequestReviewApprovedEvent(self, review):
-        (_, _, data) = self._getPullRequestEvent('reviewed')
-        data['review'] = {'content': review}
+        # Gitea sends PR reviews as a 'pull_request_review' webhook with
+        # action 'submitted' and the review state in review.state.
+        (_, _, data) = self._getPullRequestEvent('submitted')
+        data['review'] = {'state': 'approved', 'content': review}
         return (
-            'pull_request_approved',
-            'pull_request_review_approved',
+            'pull_request_review',
+            None,
             data
         )
 
     def getPullRequestReviewRejectedEvent(self, review):
-        (_, _, data) = self._getPullRequestEvent('reviewed')
-        data['review'] = {'content': review}
+        (_, _, data) = self._getPullRequestEvent('submitted')
+        data['review'] = {'state': 'request_changes', 'content': review}
         return (
-            'pull_request_rejected',
-            'pull_request_review_rejected',
+            'pull_request_review',
+            None,
             data
         )
 
     def getPullRequestReviewCommentEvent(self, review):
-        (_, _, data) = self._getPullRequestEvent('reviewed')
-        data['review'] = {'content': review}
+        # The driver takes the review comment text from review.body.
+        (_, _, data) = self._getPullRequestEvent('submitted')
+        data['review'] = {'state': 'comment', 'body': review}
         return (
-            'issue_comment',
-            'pull_request_comment',
+            'pull_request_review',
+            None,
             data
         )

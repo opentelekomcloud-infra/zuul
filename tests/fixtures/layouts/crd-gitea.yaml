@@ -4,7 +4,7 @@
     trigger:
       gitea:
         - event: gt_pull_request
-          action: changed
+          action: synchronized
     start:
       gitea: {}
     success:
@@ -18,7 +18,7 @@
     trigger:
       gitea:
         - event: gt_pull_request
-          action: changed
+          action: synchronized
     start:
       gitea: {}
     success:

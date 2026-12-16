@@ -7,7 +7,7 @@
           action:
             - opened
             - reopened
-            - changed
+            - synchronized
             - label_updated
         - event: gt_pull_request
           action: comment
