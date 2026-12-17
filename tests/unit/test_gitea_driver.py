@@ -76,6 +76,10 @@ class TestGiteaDriver(ZuulTestCase):
         A = self.fake_gitea.openFakePullRequest(
             'org/project', 'master', 'A')
 
+        # Keep the retry backoff short so the test runs fast.
+        self.scheds.first.sched._trigger_event_retry_delay = 1
+        self.scheds.first.sched._trigger_event_retry_delay_max = 2
+
         attempts = {'count': 0}
         real_get_pull_request = self.fake_gitea.getPullRequest
 
@@ -98,6 +102,39 @@ class TestGiteaDriver(ZuulTestCase):
         self.assertEqual(
             'SUCCESS', self.getJobFromHistory('project-test2').result)
         self.assertGreaterEqual(attempts['count'], 2)
+
+    @simple_layout('layouts/basic-gitea.yaml', driver='gitea')
+    @okay_tracebacks('simulated 503')
+    def test_pull_request_retry_exhausted_drops_event(self):
+        # If the source API stays down for the whole retry window, the
+        # event is retried a few times and then dropped (error log +
+        # statsd counter) rather than being held or reprocessed
+        # forever.
+        A = self.fake_gitea.openFakePullRequest(
+            'org/project', 'master', 'A')
+
+        # Shrink the retry window and backoff so the test runs fast.
+        self.scheds.first.sched._trigger_event_retry_window = 3
+        self.scheds.first.sched._trigger_event_retry_delay = 1
+        self.scheds.first.sched._trigger_event_retry_delay_max = 2
+
+        def broken_get_pull_request(project_name, pr_number):
+            raise ChangeFetchTransientError('simulated 503')
+
+        self.fake_gitea.getPullRequest = broken_get_pull_request
+        self.fake_gitea.emitEvent(A.getPullRequestOpenedEvent())
+
+        # The event is retried with backoff, then dropped once the
+        # (3s) window elapses.  Poll until the trigger queue drains.
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if len(self.scheds.first.sched.trigger_events['tenant-one']) == 0:
+                break
+            time.sleep(0.1)
+        self.assertEqual(
+            0, len(self.scheds.first.sched.trigger_events['tenant-one']))
+        # The event was dropped, not processed change-less: no jobs ran.
+        self.assertEqual(0, len(self.history))
 
     @simple_layout('layouts/basic-gitea.yaml', driver='gitea')
     def test_pull_request_closed(self):
@@ -774,6 +811,23 @@ class TestGiteaGetPullRequest(BaseTestCase):
             self.assertNotIsInstance(e, ChangeNotFound)
             self.assertNotIsInstance(e, ChangeFetchTransientError)
 
+    def test_forbidden_propagates(self):
+        # A 403 (e.g. a token without repo access, as the Zuul user
+        # gets on /branch_protections) is neither "not found" nor
+        # transient: it must propagate unchanged, and the dedicated
+        # branch_protections fallback path handles it on its own.
+        error = _http_error(403)
+        self.connection._makeRequest = mock.Mock(side_effect=error)
+        self.assertRaises(
+            requests.exceptions.HTTPError,
+            self.connection.getPullRequest, 'org/project', 47)
+        try:
+            self.connection._makeRequest = mock.Mock(side_effect=error)
+            self.connection.getPullRequest('org/project', 47)
+        except requests.exceptions.HTTPError as e:
+            self.assertNotIsInstance(e, ChangeNotFound)
+            self.assertNotIsInstance(e, ChangeFetchTransientError)
+
     def test_make_request_retries_then_raises(self):
         # A persistent 503 must exhaust the retry budget and surface
         # as ChangeFetchTransientError (not a silent None).
@@ -833,6 +887,7 @@ class TestTriggerEventRequeue(BaseTestCase):
         event = mock.Mock()
         event.timestamp = timestamp
         event.driver_name = 'gitea'
+        event.retry_count = 0
         return event
 
     def _make_tenant(self):
@@ -890,3 +945,28 @@ class TestTriggerEventRequeue(BaseTestCase):
             event, tenant, log, queue, error=Exception('503'))
 
         queue.put.assert_called_once_with('gitea', event)
+
+    def test_requeue_backoff_not_before(self):
+        # Each requeue pushes the event's not-before time out with an
+        # exponential backoff (10s, 20s, 40s, capped at 60s) so a
+        # failing event is not reprocessed (and re-requested from the
+        # source) on every queue pass.
+        sched = self._make_scheduler()
+        queue = mock.Mock()
+        event = self._make_event(time.time())
+        tenant = self._make_tenant()
+        log = logging.getLogger('zuul.test.requeue')
+
+        delays = []
+        for _ in range(4):
+            now = time.time()
+            sched._requeue_trigger_event(
+                event, tenant, log, queue, error=Exception('503'))
+            self.assertIsNotNone(event.retry_not_before)
+            delays.append(int(event.retry_not_before - now))
+            # Simulate the delay elapsing before the next attempt.
+            event.retry_not_before = 0
+
+        self.assertEqual([10, 20, 40, 60], delays)
+        self.assertEqual(4, event.retry_count)
+        self.assertEqual(4, queue.put.call_count)

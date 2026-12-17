@@ -9048,6 +9048,12 @@ class TriggerEvent(AbstractEvent):
         self.arrived_at_scheduler_timestamp = None
         self.driver_name = None
         self.branch_cache_ltime = -1
+        # For retrying the event when a transient source failure (e.g.
+        # an SCM API outage) prevented the change from being fetched.
+        # retry_not_before is an epoch timestamp; the event must not be
+        # processed before then (backoff between retry attempts).
+        self.retry_count = 0
+        self.retry_not_before = None
         span = trace.get_current_span()
         self.span_context = tracing.getSpanContext(span)
 
@@ -9084,6 +9090,8 @@ class TriggerEvent(AbstractEvent):
             ),
             "driver_name": self.driver_name,
             "branch_cache_ltime": self.branch_cache_ltime,
+            "retry_count": self.retry_count,
+            "retry_not_before": self.retry_not_before,
             "span_context": self.span_context,
         }
 
@@ -9119,6 +9127,8 @@ class TriggerEvent(AbstractEvent):
         )
         self.driver_name = d["driver_name"]
         self.branch_cache_ltime = d.get("branch_cache_ltime", -1)
+        self.retry_count = d.get("retry_count", 0)
+        self.retry_not_before = d.get("retry_not_before", None)
         self.span_context = d.get("span_context")
 
     @property
