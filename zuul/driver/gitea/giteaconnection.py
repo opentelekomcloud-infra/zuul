@@ -65,6 +65,7 @@ def _verify_signature(body, secret, signature):
     return hmac.compare_digest(expected, signature)
 
 from zuul.connection import BaseConnection, ZKBranchCacheMixin
+from zuul.exceptions import ChangeFetchTransientError, ChangeNotFound
 from zuul.web.handler import BaseWebController
 from zuul.lib.logutil import get_annotated_logger
 from zuul.lib import tracing
@@ -319,13 +320,43 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
         return self._sha_pr_cache.get(project_name, sha)
 
     def getPullRequest(self, project_name, pr_number):
-        """Get pull request details"""
+        """Get pull request details.
+
+        Returns the PR data dict, or raises:
+        - ChangeNotFound if the PR does not exist (HTTP 404)
+        - ChangeFetchTransientError if the Gitea API is temporarily
+          unavailable (5xx, still rate limited after retries, or a
+          connection/timeout failure) so callers can retry instead of
+          treating the change as missing
+        - the original client error for other 4xx responses (e.g. 401/403),
+          which are not transient
+
+        Previously this swallowed every failure and returned None, which
+        the scheduler then treated as a valid "no change": the trigger
+        event still matched the pipeline, and the event was lost (after an
+        AttributeError in the pipeline manager) the first time Gitea
+        returned a 5xx.
+        """
         try:
             data = self._makeRequest('GET', f'/repos/{project_name}/pulls/{pr_number}')
             return data
-        except Exception as e:
-            self.log.error("Failed to get pull request: %s", e)
-            return None
+        except requests.exceptions.HTTPError as e:
+            status = e.response.status_code if e.response is not None else None
+            if status == 404:
+                raise ChangeNotFound(pr_number, None)
+            if status is not None and (status >= 500 or status == 429):
+                raise ChangeFetchTransientError(
+                    "Gitea API unavailable for PR %s#%s (HTTP %s)"
+                    % (project_name, pr_number, status)) from e
+            # Other client errors (e.g. 401/403) are not transient; let
+            # them propagate so they are logged loudly instead of being
+            # silently treated as a missing change.
+            raise
+        except (requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout) as e:
+            raise ChangeFetchTransientError(
+                "Gitea API connection failed for PR %s#%s: %s"
+                % (project_name, pr_number, e)) from e
 
     def getChange(self, change_key, refresh=False, event=None):
         """Get a Change object from a change key"""
@@ -384,12 +415,14 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
             else:
                 change.patchset = None
 
-        # Fetch PR data from API
+        # Fetch PR data from API. getPullRequest raises ChangeNotFound
+        # for a missing PR and ChangeFetchTransientError for a
+        # temporarily unavailable API, so a None here means the API
+        # returned an empty body; treat it as not found rather than
+        # handing the scheduler a change-less event.
         pr_data = self.getPullRequest(change_key.project_name, number)
         if not pr_data:
-            self.log.error("Unable to fetch PR %s for project %s",
-                          number, change_key.project_name)
-            return None
+            raise ChangeNotFound(number, change_key.revision)
 
         # Update change with PR data
         def _update_change(c):
@@ -450,8 +483,15 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
         change.oldrev = change_key.oldrev
         change.newrev = change_key.newrev
         change.url = self.getGitwebUrl(change_key.project_name, sha=change.newrev)
-        if event and hasattr(event, 'commits'):
-            change.files = []
+        # The changed file list (from the push webhook's commits array) is
+        # what the scheduler's Branch.updatesConfig() checks to decide
+        # whether the push updated the tenant configuration and a tenant
+        # reconfiguration must be triggered.
+        change.files = []
+        if event and getattr(event, 'commits', None):
+            for commit in event.commits:
+                for key in ('added', 'modified', 'removed'):
+                    change.files.extend(commit.get(key, []))
         try:
             self._change_cache.set(change_key, change)
         except Exception:
@@ -1303,7 +1343,11 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
             event: Optional event context
 
         Returns:
-            Pull request dictionary or None
+            Pull request dictionary
+
+        Raises:
+            ChangeNotFound / ChangeFetchTransientError as per
+            getPullRequest().
         """
         return self.getPullRequest(project_name, pr_number)
 
@@ -1478,6 +1522,10 @@ class GiteaEventConnector(threading.Thread):
         event.branch = payload.get('ref', '').replace('refs/heads/', '')
         event.newrev = payload.get('after')
         event.oldrev = payload.get('before')
+        # The commits array (with added/modified/removed files per commit)
+        # is what the scheduler needs to decide whether the push updated
+        # the tenant's configuration (Branch.updatesConfig).
+        event.commits = payload.get('commits', [])
         event.timestamp = time.time()
 
         if event.ref and event.ref.startswith('refs/heads/'):
@@ -1561,7 +1609,12 @@ class GiteaEventConnector(threading.Thread):
         # Add PR-specific fields needed for event matching
         event.branch = pr.get('base', {}).get('ref')
         event.ref = f"refs/pull/{issue.get('number')}/head"
-        event.patchset = pr.get('head', {}).get('sha')
+        # Deliberately no event.patchset: a recheck must resolve the PR's
+        # *current* state (open/closed/merged, approvals, labels), so the
+        # change key must stay revision-less and force a re-fetch. Pinning
+        # the comment's head SHA would return the cached change from
+        # whenever the PR was last seen and make requirement checks
+        # (open/approved/label) run against stale data.
         event.title = pr.get('title', '')
 
         return event

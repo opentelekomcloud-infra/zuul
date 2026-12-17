@@ -6,7 +6,7 @@
         - event: gt_pull_request
           action:
             - opened
-            - changed
+            - synchronized
             - reopened
     success:
       gitea:

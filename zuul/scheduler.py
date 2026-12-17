@@ -216,6 +216,17 @@ class Scheduler(threading.Thread):
     tracer = trace.get_tracer("zuul")
 
     _stats_interval = 30
+    # How long (in seconds) a trigger event may be requeued while the
+    # change could not be fetched because the source's API was
+    # temporarily unavailable (e.g. a Gitea 5xx outage).  Measured from
+    # when the event was received; after this window the event is
+    # dropped with an error log.
+    _trigger_event_retry_window = 300
+    # Backoff between retry attempts for a requeued trigger event, in
+    # seconds: the first retry waits this long, and each subsequent
+    # retry doubles it, capped at _trigger_event_retry_delay_max.
+    _trigger_event_retry_delay = 10
+    _trigger_event_retry_delay_max = 60
     _semaphore_cleanup_interval = IntervalTrigger(minutes=60, jitter=60)
     _general_cleanup_interval = IntervalTrigger(minutes=60, jitter=60)
     _build_request_cleanup_interval = IntervalTrigger(seconds=60, jitter=5)
@@ -2549,6 +2560,15 @@ class Scheduler(threading.Thread):
                 tenant_state = self.event_watcher.tenant_state[tenant.name]
                 for event in self.trigger_events[tenant.name]:
                     log = get_annotated_logger(self.log, event.zuul_event_id)
+                    if (getattr(event, 'retry_not_before', None) is not None
+                            and time.time() < event.retry_not_before):
+                        # The event was requeued for retry after a
+                        # transient source failure and its backoff delay
+                        # has not elapsed; leave it in the queue (no
+                        # ack) and re-check it on a later pass.
+                        log.debug("Trigger event %s retry not yet due; "
+                                  "leaving in queue", event)
+                        continue
                     try:
                         if not tenant_state.trigger_queue_discarding:
                             log.debug("Forwarding trigger event %s", event)
@@ -2573,6 +2593,64 @@ class Scheduler(threading.Thread):
             self.log.debug("Skipping locked trigger event queue in tenant %s",
                            tenant.name)
 
+    def _requeue_trigger_event(self, event, tenant, log, queue, error):
+        """Requeue a trigger event whose change fetch failed transiently.
+
+        A source API outage (e.g. Gitea returning 5xx) must not cause
+        trigger events to be silently dropped: the event is requeued so
+        it is retried on a later pass, but only while the event is still
+        within the retry window (measured from when it was received), so
+        a prolonged outage does not hold events indefinitely.
+
+        Retries are spaced out with an exponential backoff
+        (_trigger_event_retry_delay, doubling per attempt, capped at
+        _trigger_event_retry_delay_max): without it a failing event
+        would be reprocessed on every queue pass, each attempt making
+        another (possibly long, e.g. 429 Retry-After) source request on
+        the trigger-queue thread.  The event carries its not-before time
+        (retry_not_before) and is left in the queue, un-acked, until
+        that time is reached.
+
+        Note: requeued events go to the tail of the queue, so a later
+        event for the same change (e.g. a close after an update) can be
+        processed first.  That is benign: each pass re-fetches the
+        change's current state, and the pipeline manager deduplicates
+        per change, so the final state converges on the latest one.
+        """
+        if (event.timestamp and
+                time.time() - event.timestamp <
+                self._trigger_event_retry_window):
+            event.retry_count = (event.retry_count or 0) + 1
+            delay = min(
+                self._trigger_event_retry_delay *
+                (2 ** (event.retry_count - 1)),
+                self._trigger_event_retry_delay_max)
+            event.retry_not_before = time.time() + delay
+            log.warning(
+                "Transient error fetching change for event %s: %s; "
+                "requeueing for retry (attempt %d, not before %ds from "
+                "now) in tenant %s",
+                event, error, event.retry_count, delay, tenant.name)
+            queue.put(event.driver_name, event)
+            # The run handler only wakes on ZK events; schedule a wake
+            # when the backoff delay elapses so the event is rechecked
+            # without waiting for unrelated activity.
+            wake_event = getattr(self, 'wake_event', None)
+            if wake_event is not None:
+                threading.Timer(delay + 1, wake_event.set).start()
+        else:
+            log.error(
+                "Transient error fetching change for event %s: %s; "
+                "giving up after retry window in tenant %s",
+                event, error, tenant.name)
+            # Make the exhaustion (an event dropped after retries)
+            # alertable, not just a log line.
+            statsd = getattr(self, 'statsd', None)
+            if statsd:
+                statsd.incr(
+                    "zuul.tenant.%s.trigger_event.retry_exhausted"
+                    % tenant.name)
+
     def _forward_trigger_event(self, event, tenant):
         log = get_annotated_logger(self.log, event.zuul_event_id)
         trusted, project = tenant.getProject(event.canonical_project_name)
@@ -2586,6 +2664,20 @@ class Scheduler(threading.Thread):
         except exceptions.ChangeNotFound as e:
             log.debug("Unable to get change %s from source %s",
                       e.change, project.source)
+            return
+        except exceptions.ChangeFetchTransientError as e:
+            self._requeue_trigger_event(
+                event, tenant, log,
+                queue=self.trigger_events[tenant.name], error=e)
+            return
+
+        if change is None:
+            # A source returning None means the change key does not
+            # belong to it; dropping here (loudly) is the only safe
+            # option, and protects the pipeline managers from
+            # AttributeError on change-less events.
+            log.warning("Source returned no change for event %s; "
+                        "not forwarding", event)
             return
 
         reconfigure_tenant = False
@@ -2661,36 +2753,55 @@ class Scheduler(threading.Thread):
         span.set_attribute("reconfigure_tenant", reconfigure_tenant)
         event.span_context = tracing.getSpanContext(span)
 
-        for manager in tenant.layout.pipeline_managers.values():
-            # For most kinds of dependencies, it's sufficient to check
-            # if this change is already in the pipeline, because the
-            # only way to update a dependency cycle is to update one
-            # of the changes in it.  However, dependencies-by-topic
-            # can have changes added to the cycle without updating any
-            # of the existing changes in the cycle.  That means in
-            # order to detect whether a new change is added to an
-            # existing cycle in the pipeline, we need to know all of
-            # the dependencies of the new change, and check if *they*
-            # are in the pipeline.  Therefore, go ahead and update our
-            # dependencies here so they are available for comparison
-            # against the pipeline contents.  This front-loads some
-            # work that otherwise would happen in the pipeline
-            # manager, but the result of the work goes into the change
-            # cache, so it's not wasted; it's just less parallelized.
-            if isinstance(change, Change):
-                manager.updateCommitDependencies(change, event)
-            if (
-                manager.eventMatches(event, change)
-                or manager.isChangeRelevantToPipeline(change)
-            ):
-                self.pipeline_trigger_events[tenant.name][
-                    manager.pipeline.name
-                ].put(event.driver_name, event)
+        try:
+            for manager in tenant.layout.pipeline_managers.values():
+                # For most kinds of dependencies, it's sufficient to
+                # check if this change is already in the pipeline,
+                # because the only way to update a dependency cycle is
+                # to update one of the changes in it.  However,
+                # dependencies-by-topic can have changes added to the
+                # cycle without updating any of the existing changes in
+                # the cycle.  That means in order to detect whether a
+                # new change is added to an existing cycle in the
+                # pipeline, we need to know all of the dependencies of
+                # the new change, and check if *they* are in the
+                # pipeline.  Therefore, go ahead and update our
+                # dependencies here so they are available for
+                # comparison against the pipeline contents.  This
+                # front-loads some work that otherwise would happen in
+                # the pipeline manager, but the result of the work goes
+                # into the change cache, so it's not wasted; it's just
+                # less parallelized.
+                if isinstance(change, Change):
+                    manager.updateCommitDependencies(change, event)
+                if (
+                    manager.eventMatches(event, change)
+                    or manager.isChangeRelevantToPipeline(change)
+                ):
+                    self.pipeline_trigger_events[tenant.name][
+                        manager.pipeline.name
+                    ].put(event.driver_name, event)
+        except exceptions.ChangeFetchTransientError as e:
+            # A transient source failure while resolving dependencies
+            # must not drop the event (the generic handler would ack
+            # it); retry it instead.
+            self._requeue_trigger_event(
+                event, tenant, log,
+                queue=self.trigger_events[tenant.name], error=e)
 
     def process_pipeline_trigger_queue(self, tenant, tenant_lock, manager):
         for event in self.pipeline_trigger_events[tenant.name][
                 manager.pipeline.name]:
             log = get_annotated_logger(self.log, event.zuul_event_id)
+            if (getattr(event, 'retry_not_before', None) is not None
+                    and time.time() < event.retry_not_before):
+                # The event was requeued for retry after a transient
+                # source failure and its backoff delay has not elapsed;
+                # leave it in the queue (no ack) and re-check it on a
+                # later pass.
+                log.debug("Trigger event %s retry not yet due; leaving "
+                          "in queue", event)
+                continue
             if not isinstance(event, SupercedeEvent):
                 local_state = self.local_layout_state[tenant.name]
                 last_ltime = local_state.last_reconfigure_event_ltime
@@ -2737,19 +2848,42 @@ class Scheduler(threading.Thread):
             log.debug("Unable to get change %s from source %s",
                       e.change, project.source)
             return
+        except exceptions.ChangeFetchTransientError as e:
+            self._requeue_trigger_event(
+                event, tenant, log,
+                queue=self.pipeline_trigger_events[tenant.name][
+                    manager.pipeline.name],
+                error=e)
+            return
 
-        if event.isPatchsetCreated():
-            manager.removeOldVersionsOfChange(change, event)
-        elif event.isChangeAbandoned():
-            manager.removeAbandonedChange(change, event)
+        if change is None:
+            log.warning("Source returned no change for event %s; "
+                        "not processing", event)
+            return
 
-        # Let the pipeline update any dependencies that may need
-        # refreshing if this change has updated.
-        if event.isPatchsetCreated() or event.isMessageChanged():
-            manager.refreshDeps(change, event)
+        try:
+            if event.isPatchsetCreated():
+                manager.removeOldVersionsOfChange(change, event)
+            elif event.isChangeAbandoned():
+                manager.removeAbandonedChange(change, event)
 
-        if match_info := manager.eventMatches(event, change):
-            manager.addChange(change, event, debug=match_info.debug)
+            # Let the pipeline update any dependencies that may need
+            # refreshing if this change has updated.
+            if event.isPatchsetCreated() or event.isMessageChanged():
+                manager.refreshDeps(change, event)
+
+            if match_info := manager.eventMatches(event, change):
+                manager.addChange(change, event, debug=match_info.debug)
+        except exceptions.ChangeFetchTransientError as e:
+            # A transient source failure while resolving dependencies
+            # or matching must not enqueue the change without its
+            # dependencies (a gate could run or merge ahead of them);
+            # retry the event instead.
+            self._requeue_trigger_event(
+                event, tenant, log,
+                queue=self.pipeline_trigger_events[tenant.name][
+                    manager.pipeline.name],
+                error=e)
 
     def process_tenant_management_queue(self, tenant):
         try:

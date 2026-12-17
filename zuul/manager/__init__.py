@@ -1155,7 +1155,17 @@ class PipelineManager(metaclass=ABCMeta):
                 if not source:
                     continue
                 log.debug("  Found source: %s", source)
-                dep = source.getChangeByURLWithRetry(match, event)
+                try:
+                    dep = source.getChangeByURLWithRetry(match, event)
+                except exceptions.ChangeNotFound:
+                    log.debug("Dependency %s not found", match)
+                    continue
+                # A transient source failure (e.g. an API outage) raises
+                # ChangeFetchTransientError and is deliberately *not*
+                # caught here: enqueuing the change without its
+                # dependency could let a gate run or merge ahead of it.
+                # It propagates to the scheduler, which requeues the
+                # trigger event for retry.
                 if dep and (not dep.is_merged) and dep not in dependencies:
                     log.debug("  Adding dependency: %s", dep)
                     dependencies.append(dep)
