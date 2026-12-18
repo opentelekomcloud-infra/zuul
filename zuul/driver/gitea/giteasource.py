@@ -97,7 +97,7 @@ class GiteaSource(BaseSource):
             change.oldrev = getattr(event, 'oldrev', None)
             change.newrev = getattr(event, 'newrev', None)
             change.url = self.connection.getGitwebUrl(change_key.project_name, sha=change.newrev)
-            change.files = []
+            change.files = self.connection.getPushedFileNames(event)
             change.source_event = event
             self.log.debug("Created Branch change: %s" % change)
 
