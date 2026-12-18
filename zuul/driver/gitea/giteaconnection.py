@@ -451,7 +451,7 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
         change.newrev = change_key.newrev
         change.url = self.getGitwebUrl(change_key.project_name, sha=change.newrev)
         if event and hasattr(event, 'commits'):
-            change.files = []
+            change.files = self.getPushedFileNames(event)
         try:
             self._change_cache.set(change_key, change)
         except Exception:
@@ -662,6 +662,31 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
             change.enable_status_check = False
             change.required_contexts = []
             change.approved = True
+
+    def updateChangeAttributes(self, change, **attrs):
+        """Set attributes on a change and persist them in the cache."""
+        def _update_attrs(c):
+            for name, value in attrs.items():
+                setattr(c, name, value)
+        if change.cache_stat is None:
+            _update_attrs(change)
+            return
+        self._change_cache.updateChangeWithRetry(
+            change.cache_stat.key, change, _update_attrs)
+
+    def getPushedFileNames(self, event):
+        """Files touched by a push, or None when the payload cannot tell."""
+        commits = getattr(event, 'commits', None)
+        if not commits:
+            return None
+        keys = ('added', 'modified', 'removed')
+        files = set()
+        for commit in commits:
+            if not any(key in commit for key in keys):
+                return None
+            for key in keys:
+                files.update(commit.get(key) or [])
+        return list(files)
 
     def getPullFiles(self, project_name, pr_number):
         """Get list of changed files in a pull request"""
@@ -1479,6 +1504,12 @@ class GiteaEventConnector(threading.Thread):
         event.newrev = payload.get('after')
         event.oldrev = payload.get('before')
         event.timestamp = time.time()
+        # Gitea truncates the commit list; an incomplete list means unknown.
+        commits = payload.get('commits') or []
+        total = payload.get('total_commits')
+        if total is not None and total > len(commits):
+            commits = None
+        event.commits = commits
 
         if event.ref and event.ref.startswith('refs/heads/'):
             # Sets branch_updated/created/deleted; without it the scheduler

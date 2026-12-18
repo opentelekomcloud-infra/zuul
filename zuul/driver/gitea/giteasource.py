@@ -61,6 +61,9 @@ class GiteaSource(BaseSource):
         # TODO: Implement using Gitea API
         return self.connection.getRefSha(project.name, ref)
 
+    def setChangeAttributes(self, change, **attrs):
+        return self.connection.updateChangeAttributes(change, **attrs)
+
     def getChange(self, change_key, refresh=False, event=None):
         """Get a change object from an event"""
         self.log.debug("Getting change for key: %s, type: %s" %
@@ -97,7 +100,7 @@ class GiteaSource(BaseSource):
             change.oldrev = getattr(event, 'oldrev', None)
             change.newrev = getattr(event, 'newrev', None)
             change.url = self.connection.getGitwebUrl(change_key.project_name, sha=change.newrev)
-            change.files = []
+            change.files = self.connection.getPushedFileNames(event)
             change.source_event = event
             self.log.debug("Created Branch change: %s" % change)
 
