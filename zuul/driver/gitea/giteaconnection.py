@@ -424,7 +424,7 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
         change.newrev = change_key.newrev
         change.url = self.getGitwebUrl(change_key.project_name, sha=change.newrev)
         if event and hasattr(event, 'commits'):
-            change.files = self.getPushedFileNames(event)
+            change.files = []
         try:
             self._change_cache.set(change_key, change)
         except Exception:
@@ -476,7 +476,7 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
         change.newrev = change_key.newrev
         change.url = self.getGitwebUrl(change_key.project_name, sha=change.newrev)
         if event and hasattr(event, 'commits'):
-            change.files = self.getPushedFileNames(event)
+            change.files = []
         try:
             self._change_cache.set(change_key, change)
         except Exception:
@@ -662,6 +662,17 @@ class GiteaConnection(ZKBranchCacheMixin, BaseConnection):
             change.enable_status_check = False
             change.required_contexts = []
             change.approved = True
+
+    def updateChangeAttributes(self, change, **attrs):
+        """Set attributes on a change and persist them in the cache."""
+        def _update_attrs(c):
+            for name, value in attrs.items():
+                setattr(c, name, value)
+        if change.cache_stat is None:
+            _update_attrs(change)
+            return
+        self._change_cache.updateChangeWithRetry(
+            change.cache_stat.key, change, _update_attrs)
 
     def getPushedFileNames(self, event):
         """Files touched by a push, or None when the payload cannot tell."""

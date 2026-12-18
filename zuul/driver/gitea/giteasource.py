@@ -61,6 +61,9 @@ class GiteaSource(BaseSource):
         # TODO: Implement using Gitea API
         return self.connection.getRefSha(project.name, ref)
 
+    def setChangeAttributes(self, change, **attrs):
+        return self.connection.updateChangeAttributes(change, **attrs)
+
     def getChange(self, change_key, refresh=False, event=None):
         """Get a change object from an event"""
         self.log.debug("Getting change for key: %s, type: %s" %

@@ -25,6 +25,7 @@ from zuul.driver.gitea.giteaconnection import (
     GiteaConnection,
     GiteaEventConnector,
 )
+from zuul.driver.gitea.giteamodel import GiteaTriggerEvent
 from zuul.driver.gitea.giteasource import GiteaSource
 from zuul.model import ChangeKey
 
@@ -57,11 +58,19 @@ def payload(commits, total=None):
 
 
 class FakeCache:
+    def __init__(self):
+        self.updates = []
+
     def get(self, key):
         return None
 
     def set(self, key, change):
         pass
+
+    def updateChangeWithRetry(self, key, change, update):
+        update(change)
+        self.updates.append((key, change))
+        return change
 
 
 def make_log():
@@ -162,6 +171,47 @@ class TestGiteaPushFiles(unittest.TestCase):
         change = conn._getBranch(key, event=event)
         self.assertEqual(change.files, ["zuul.d/jobs.yaml"])
         self.assertTrue(change.updatesConfig(make_tenant()))
+
+    def test_tag_change_keeps_empty_files(self):
+        conn, _ = make_connection()
+        body = payload([])
+        body["ref"] = "refs/tags/v1"
+        event = make_event(conn, body)
+        key = ChangeKey("gitea-vm", PROJECT, "Tag", "v1", f"{OLD}..{NEW}")
+        change = conn._getTag(key, event=event)
+        self.assertEqual(change.files, [])
+
+    def test_unknown_commits_survive_event_serialization(self):
+        conn, _ = make_connection()
+        commits = [commit(modified=["docs/a.html"])] * 5
+        event = make_event(conn, payload(commits, total=7))
+        restored = GiteaTriggerEvent()
+        restored.updateFromDict(event.toDict())
+        self.assertIsNone(restored.commits)
+        self.assertIsNone(conn.getPushedFileNames(restored))
+
+    def test_set_change_attributes_persists_in_cache(self):
+        conn, project = make_connection()
+        event = make_event(conn, payload([]))
+        source = GiteaSource.__new__(GiteaSource)
+        source.log = make_log()
+        source.connection = conn
+        source.getProject = lambda name: project
+        key = ChangeKey("gitea-vm", PROJECT, "Branch", "main",
+                        f"{OLD}..{NEW}")
+        change = source.getChange(key, event=event)
+        self.assertIsNone(change.files)
+        change.cache_stat = types.SimpleNamespace(key=key)
+        source.setChangeAttributes(change, files=["zuul.yaml"])
+        self.assertEqual(change.files, ["zuul.yaml"])
+        self.assertEqual(conn._change_cache.updates, [(key, change)])
+
+    def test_set_change_attributes_without_cache_entry(self):
+        conn, project = make_connection()
+        change = types.SimpleNamespace(cache_stat=None, files=None)
+        conn.updateChangeAttributes(change, files=[])
+        self.assertEqual(change.files, [])
+        self.assertEqual(conn._change_cache.updates, [])
 
 
 if __name__ == "__main__":
